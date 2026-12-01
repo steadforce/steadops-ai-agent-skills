@@ -93,6 +93,10 @@ Optional settings: `KUBECONFIG`, `MAINT_DEPLOYMENT` (default: the Application na
 the stage. The script records the state in an annotation on the Application and in a file in the state directory, and it
 changes only sync policies and replica counts.
 
+With `--with-runners`, a KEDA ScaledObject that targets the runner StatefulSet is paused at 0 replicas (annotation
+`autoscaling.keda.sh/paused-replicas`) while the mode is on, recorded in the state and resumed by `off`; without that, a
+trigger would scale the runners up again behind the 45 second check. One that is paused already is left alone.
+
 ## Test first
 
 Run the full cycle on the dev stage before production: on, hold for several minutes (longer than the parent's refresh),

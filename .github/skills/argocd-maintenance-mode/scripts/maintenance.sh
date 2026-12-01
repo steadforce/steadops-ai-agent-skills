@@ -27,6 +27,9 @@
 #   MAINT_ROOT_APP              parent app-of-apps Application (default: applications-root)
 #   MAINT_STATE_DIR             where state files are written (default: $XDG_STATE_HOME/argocd-maintenance)
 #   MAINT_CMD                   command shown in the "undo with" hint (default: this script, set it when a wrapper calls it)
+#   (KEDA)                      a ScaledObject that targets the runner StatefulSet is paused at 0 replicas by `on` (annotation
+#                               autoscaling.keda.sh/paused-replicas, recorded in the state) and resumed by `off`; one that is
+#                               paused already is left alone.
 #   MAINT_ACCEPT_SUSPENDED      set to 1 to accept Synced/Suspended as a healthy application (default: only Synced/Healthy). Argo CD
 #                               reports Suspended while a workload is paused on purpose, for example runner pools that KEDA keeps at 0
 #                               replicas: `on` would refuse to start, and `off` would keep the marker, although nothing is wrong.
@@ -65,6 +68,12 @@ runner_pods_running() { local out; out="$(kubectl get pods -n "$ns" --no-headers
 # jobs that are running RIGHT NOW: the job containers in the docker of each running runner pod (a pod that is not running cannot run a job).
 # The log check in `on` only sees jobs that STARTED in the last 10 minutes; a long job that started earlier would be missed.
 active_jobs() { local n=0 c p pods; pods="$(runner_pods_running)" || return 1; for p in $pods; do c="$(kubectl exec -n "$ns" "$p" -c "$runner_ctr" -- docker ps -q --filter "name=$job_filter")" || return 1; n=$((n + $(printf '%s' "$c" | grep -c . || true))); done; echo "$n"; }
+# KEDA ScaledObjects of the runner StatefulSet that are not paused yet: with replicas at 0 a trigger would scale the runners up again.
+# Fails when the inspection fails; no keda.sh API means no ScaledObject.
+scalers() { local out; out="$(kubectl api-resources --api-group=keda.sh --no-headers -o name)" || return 1
+  printf '%s\n' "$out" | grep -qx 'scaledobjects.keda.sh' || { echo '[]'; return 0; }
+  kubectl get scaledobjects.keda.sh -n "$ns" -o json | python3 -I -c 'import sys,json
+print(json.dumps([i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i["spec"]["scaleTargetRef"].get("name")==sys.argv[1] and i["spec"]["scaleTargetRef"].get("kind","StatefulSet")=="StatefulSet" and "autoscaling.keda.sh/paused-replicas" not in i["metadata"].get("annotations",{})]))' "$runners"; }
 jp() { kubectl get application -n "$argo_ns" "$1" -o jsonpath="$2"; }
 marker() { kubectl get application -n "$argo_ns" "$app" -o json | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["metadata"].get("annotations",{}).get(sys.argv[1],""))' "$key"; }
 pj() { python3 -I -c "import sys,json; d=json.loads(sys.argv[1]); print($2)" "$1"; }
@@ -90,12 +99,14 @@ on)
   fi
   rsp="$(jp "$root_app" '{.spec.syncPolicy}')"; rheal="$(jp "$root_app" '{.spec.syncPolicy.automated.selfHeal}')"; rauto="$(jp "$root_app" '{.spec.syncPolicy.automated}')"
   if [ -n "$rauto" ] && [ $pause_root = 0 ]; then stop "$root_app has auto-sync on (selfHeal: ${rheal:-off}): with selfHeal it re-applies the sync policy of $app within seconds, without it any new root revision syncs and restores the pause. Run again with --pause-root (the root's auto-sync is paused and restored by off)"; fi
+  sc='[]'; [ $with_runners = 0 ] || sc="$(scalers)" || stop "could not inspect the KEDA ScaledObjects of $runners: nothing was changed"
   g="$(kubectl get deploy -n "$ns" "$dep" -o jsonpath='{.spec.replicas}')"; r=-1; [ -z "$runners" ] || r="$(kubectl get sts -n "$ns" "$runners" -o jsonpath='{.spec.replicas}')"; sp="$(jp "$app" '{.spec.syncPolicy}')"
   [ -n "$sp" ] || stop "the application has no syncPolicy to record"
   [ -n "$rsp" ] || rsp='{}'
   state="$(python3 -I -c 'import sys,json; d={"since":sys.argv[1],"replicas":int(sys.argv[2]),"runners":int(sys.argv[3]),"withRunners":bool(int(sys.argv[4])),"syncPolicy":json.loads(sys.argv[5])}
+if json.loads(sys.argv[8]): d["pausedScalers"]=json.loads(sys.argv[8])
 if int(sys.argv[6]): d["rootSyncPolicy"]=json.loads(sys.argv[7])
-print(json.dumps(d,separators=(",",":")))' "$(date +%FT%T%z)" "$g" "$r" "$with_runners" "$sp" "$pause_root" "$rsp")"
+print(json.dumps(d,separators=(",",":")))' "$(date +%FT%T%z)" "$g" "$r" "$with_runners" "$sp" "$pause_root" "$rsp" "$sc")"
   mkdir -p "$state_dir"; sf="$state_dir/$app-$label-$(date +%Y%m%d-%H%M%S).json"; ( umask 077; printf '%s\n' "$state" > "$sf" ); echo "  state written to $sf (for a manual restore if the script dies)"
   if [ $pause_root = 1 ]; then
     # pause the parent FIRST and wait until it is quiet: a sync decided before the pause would re-apply the child within seconds
@@ -115,6 +126,8 @@ print(json.dumps(d,separators=(",",":")))' "$(date +%FT%T%z)" "$g" "$r" "$with_r
     [ $idle = 1 ] || stop "application $a still has a pending or running sync after 2 minutes: nothing was scaled down. The state is recorded, run off to restore the sync policy and try again later"
   done
   echo "  ok: no pending or running sync on $watch_apps"
+  # a KEDA scaler of the runners is paused at 0 for the time of the maintenance (recorded in the state, resumed by off)
+  for so in $(pj "$sc" '" ".join(d)'); do kubectl annotate scaledobject -n "$ns" "$so" autoscaling.keda.sh/paused-replicas=0 --overwrite >/dev/null; echo "  KEDA ScaledObject $so paused at 0 replicas"; done
   kubectl scale deploy -n "$ns" "$dep" --replicas=0 >/dev/null; [ $with_runners = 0 ] || kubectl scale sts -n "$ns" "$runners" --replicas=0 >/dev/null
   n=1; r_left=0; for _ in $(seq 1 60); do n="$(app_pods)" || stop "could not list the application pods (the scale-down was requested, check by hand)"; r_left=0; [ $with_runners = 0 ] || { r_left="$(runner_pods_all | wc -l)" || stop "could not list the runner pods"; }; [ "$n" = 0 ] && [ "$r_left" = 0 ] && break; sleep 5; done
   echo "  application pods left: $n$([ $with_runners = 1 ] && echo ", runner pods left: $r_left")"
@@ -131,6 +144,7 @@ off)
   if [ -z "$m" ]; then [ $defaults = 1 ] || stop "no maintenance marker on $app: if you are sure, run with --defaults (1 replica, auto-sync with prune and self-heal)"; m='{"replicas":1,"runners":-1,"withRunners":false,"syncPolicy":{"automated":{"enabled":true,"prune":true,"selfHeal":true},"syncOptions":["ApplyOutOfSyncOnly=true","CreateNamespace=true"]}}'; echo "  WARNING: no marker, using the defaults"; fi
   g="$(pj "$m" 'd["replicas"]')"; r="$(pj "$m" 'd["runners"] if d["withRunners"] else -1')"; sp="$(pj "$m" 'json.dumps(d["syncPolicy"])')"
   [ "$r" = -1 ] || { kubectl scale sts -n "$ns" "$runners" --replicas="$r" >/dev/null; echo "  runners scaled to $r"; }
+  for so in $(pj "$m" '" ".join(d.get("pausedScalers",[]))'); do kubectl annotate scaledobject -n "$ns" "$so" autoscaling.keda.sh/paused-replicas- >/dev/null; echo "  KEDA ScaledObject $so resumed"; done
   kubectl scale deploy -n "$ns" "$dep" --replicas="$g" >/dev/null; echo "  deployment scaled to $g"
   kubectl rollout status deploy -n "$ns" "$dep" --timeout=300s >/dev/null || stop "the deployment did not become ready in 5 minutes (still in maintenance mode, auto-sync still paused): read the pod log"
   c=""; for _ in $(seq 1 24); do c="$(hz)"; [ "$c" = 200 ] && break; sleep 5; done; [ "$c" = 200 ] || stop "health answers $c after the scale-up (auto-sync still paused)"
