@@ -1,7 +1,7 @@
 ---
 name: istio-prod-promotion
 description: Use when promoting an Istio version from main to production by moving the prod tag in the istio repositories.
-version: 1.0.0
+version: 1.1.0
 category: Operations Workflow
 license: MIT
 compatibility: opencode
@@ -46,7 +46,9 @@ Use this skill for requests like:
 - Push access to the four repositories. When tags are created through the GitHub API instead of `git push`, the token
   needs `Contents: write` **and** `Workflows: write`; without the latter GitHub answers
   `403 Resource not accessible by personal access token` for commits that touch workflow files.
-- A quiet time window: the istiod step restarts every workload with a sidecar once.
+- A quiet time window: the istiod step restarts every workload with a sidecar once. Production changes run Monday to
+  Thursday, 09:00 to 16:00 German time (see `prod-tag-promotion`); a patch update of four repositories takes about
+  30 minutes in total, so start no later than about 14:30. An override is only for an explicit instruction.
 
 ## Constraints
 
@@ -86,17 +88,25 @@ reach production yet.
 
 ### 2. Review what changes on production
 
-Render the current `prod` commit and the target commit with the production value files, the Helm parameters, and any
-inline `helm.values` of the Argo CD application, then diff the output. Use the Helm major version Argo CD uses.
+Render the current `prod` commit and the target commit with the LIVE sources of the Argo CD application: the value
+files that exist in each commit, the Helm parameters, any inline `helm.values`, the cluster's Kubernetes version, and
+all API versions of the cluster (`--api-versions`). Use the Helm major version Argo CD uses. Compare per object
+(group, kind, namespace, name), not per line.
 
 ```sh
 helm template <release> . -n <namespace> --kube-version <cluster version> \
   -f values-subchart-overrides.yaml -f values-production.yaml -f values-<cluster>.yaml \
-  --set global.stage=production --set global.clusterName=<cluster>
+  --set global.stage=production --set global.clusterName=<cluster> --api-versions <each api version of the cluster>
 ```
 
 Accept only upstream chart changes of the new version (CRDs, injector template, labels) and changes you intended,
 such as an update job fix. Investigate everything else before continuing.
+
+For a patch update (for example 1.30.7 to 1.30.8) expect: no object added or removed, the `istio-cni` DaemonSet image,
+`istiod` image, the tag in the ConfigMap `values`, the `istioctl` job images, and otherwise only the version and chart
+labels (`app.kubernetes.io/version`, `helm.sh/chart`) on most objects, CRDs included. A repository where only labels
+change (the gateways) still rolls its pods once because the pod template label changes. A target commit that also
+contains CI workflow updates is fine: workflow files do not reach the cluster.
 
 ### 3. Pre-checks on production
 
@@ -113,8 +123,23 @@ kubectl -n argocd get applications --no-headers \
 
 ### 4. Promote one repository
 
-Run in the local clone of the repository. The backup tag is named after the tag date of the current `prod` in German
-local time and points to the current `prod` commit:
+Prefer a guarded script with one run per repository (`cni`, `istio`, `ingress`, `egress`) over typing the commands
+below. It makes the manual flow repeatable:
+
+- Without `--confirm` it is a dry run: it prints the guards and the plan and changes nothing.
+- The real run needs `--confirm "promote istio-<step> <first 7 characters of the target>"`, for example
+  `promote istio-cni 1804f00`. Ask for the exact string for each step, or for all four at once.
+- Guards: the target is on `main`, the `prod` tag is at the reviewed commit, the backup tag does not exist, the time
+  window, the token validity, the previous step is done, no sync is running, istiod, ingress and egress have at least 2
+  ready replicas, the `PodDisruptionBudget` of istiod exists, and every other application is Synced and Healthy.
+  Accept an OutOfSync application only when it is known and intended (for example the root application with a pending
+  prune, or an application that waits for the deletion of a protected secret), and name it in the script.
+- It creates and verifies the annotated backup tag, moves `prod` with `--force-with-lease`, waits for Argo CD and for
+  the step's own readiness check, and prints the result checks of step 5.
+
+The manual commands remain the reference for what the script does. Run them in the local clone of the repository. The
+backup tag is named after the tag date of the current `prod` in German local time and points to the current `prod`
+commit:
 
 ```sh
 git fetch origin main
@@ -144,6 +169,10 @@ use a plain `-f`. Write down the full target commit of every repository; the rol
 | `istio-ingress`, `istio-egress` | Deployment rolled out, all replicas ready, chart label shows the new version |
 | every step | Argo CD application Synced and Healthy on the target commit; no new non-running pods; main URLs answer |
 
+A pod that is only `Terminating` in the "no pod outside Running" check is not an Istio failure when it belongs to
+another workload that scales (for example a CI runner removed by its autoscaler); name the pod and judge it separately
+instead of treating the whole step as failed.
+
 For the istiod step, follow the job log. The job waits for the istiod rollout, reads the target version from the
 istiod image, and restarts one workload at a time:
 
@@ -152,8 +181,9 @@ kubectl -n istio-system logs -f job/update-istio-dataplane
 ```
 
 A job pod that starts while the Argo CD sync is still running is expected; it only continues after istiod is rolled
-out. When the job is done, every proxy must run the new version (the baseline command from step 3). The job also
-restarts the gateway pods, so the gateway steps afterwards only change chart labels.
+out. The restarts take time: 18 proxies needed about 14 minutes on 2026-12-01, so allow up to an hour. When the job is
+done, every proxy must run the new version (the baseline command from step 3). The job also restarts the gateway pods,
+so the gateway steps afterwards only change chart labels.
 
 ### 6. Roll back
 
