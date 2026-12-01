@@ -27,6 +27,9 @@
 #   MAINT_ROOT_APP              parent app-of-apps Application (default: applications-root)
 #   MAINT_STATE_DIR             where state files are written (default: $XDG_STATE_HOME/argocd-maintenance)
 #   MAINT_CMD                   command shown in the "undo with" hint (default: this script, set it when a wrapper calls it)
+#   MAINT_ACCEPT_SUSPENDED      set to 1 to accept Synced/Suspended as a healthy application (default: only Synced/Healthy). Argo CD
+#                               reports Suspended while a workload is paused on purpose, for example runner pools that KEDA keeps at 0
+#                               replicas: `on` would refuse to start, and `off` would keep the marker, although nothing is wrong.
 #
 # --pause-root: the parent is paused whenever it has auto-sync on (with selfHeal it re-applies the child within seconds,
 #   without it any new root revision does); `on` refuses to start without the flag in that case.
@@ -36,6 +39,8 @@
 # While the mode is on the application does not sync: a tag move does NOT deploy.
 set -euo pipefail
 
+# the health states of the application that count as "up": see MAINT_ACCEPT_SUSPENDED
+ok_state() { [ "$1" = Synced/Healthy ] || { [ "${MAINT_ACCEPT_SUSPENDED:-0}" = 1 ] && [ "$1" = Synced/Suspended ]; }; }
 usage() { echo "usage: $0 on|off|status <label> [--with-runners] [--force] [--pause-root] [--defaults]" >&2; exit 2; }
 action="${1:-}"; label="${2:-}"; [ -n "$action" ] && [ -n "$label" ] || usage; shift 2
 with_runners=0; force=0; defaults=0; pause_root=0
@@ -74,7 +79,7 @@ status)
   echo "  health: $(hz)"; if [ -n "$runners" ]; then act="$(active_jobs)" && echo "  job containers running on the runners now: $act" || echo "  job containers running on the runners now: UNKNOWN (the inspection failed)"; fi;;
 on)
   [ -z "$(marker)" ] || stop "already in maintenance mode (see status)"
-  [ "$(jp "$app" '{.status.sync.status}/{.status.health.status}')" = Synced/Healthy ] || stop "application $app is not Synced/Healthy"
+  ok_state "$(jp "$app" '{.status.sync.status}/{.status.health.status}')" || stop "application $app is not Synced/Healthy (it is $(jp "$app" '{.status.sync.status}/{.status.health.status}'))"
   [ "$(jp "$app" '{.status.operationState.phase}')" != Running ] || stop "an Argo CD sync is running"
   if [ -n "$runners" ]; then
     pods="$(runner_pods_running)" || stop "could not list the runner pods: runner activity is unknown, nothing was changed"
@@ -141,9 +146,9 @@ off)
   echo "  auto-sync restored: $(jp "$app" '{.spec.syncPolicy.automated}')"
   rsp="$(pj "$m" 'json.dumps(d["rootSyncPolicy"]) if "rootSyncPolicy" in d else ""')"
   if [ -n "$rsp" ]; then kubectl patch application -n "$argo_ns" "$root_app" --type=merge -p "{\"spec\":{\"syncPolicy\":$rsp}}" >/dev/null; echo "  auto-sync of $root_app restored: $(jp "$root_app" '{.spec.syncPolicy.automated}')"; fi
-  s=""; for _ in $(seq 1 24); do s="$(jp "$app" '{.status.sync.status}/{.status.health.status}')"; [ "$s" = Synced/Healthy ] && break; sleep 5; done; echo "  application: $s"
+  s=""; for _ in $(seq 1 24); do s="$(jp "$app" '{.status.sync.status}/{.status.health.status}')"; ok_state "$s" && break; sleep 5; done; echo "  application: $s"
   # the recovery state stays on the Application until both policies are restored AND the application is Synced and Healthy
-  if [ "$s" != Synced/Healthy ]; then echo "STOP: the application is '$s', not Synced/Healthy: the maintenance marker is KEPT (run off again after you looked at it)" >&2; exit 1; fi
+  if ! ok_state "$s"; then echo "STOP: the application is '$s', not Synced/Healthy: the maintenance marker is KEPT (run off again after you looked at it)" >&2; exit 1; fi
   kubectl annotate application -n "$argo_ns" "$app" "$key-" >/dev/null
   echo "MAINTENANCE MODE OFF";;
 *) usage;;

@@ -89,7 +89,7 @@ export MAINT_RUNNERS_STS=my-runner   # optional: runners or workers that are sca
 
 Optional settings: `KUBECONFIG`, `MAINT_DEPLOYMENT` (default: the Application name), `MAINT_RUNNER_CONTAINER`,
 `MAINT_JOB_CONTAINER_FILTER` and `MAINT_JOB_START_PATTERN` (how running jobs are found), `MAINT_ARGOCD_NS`,
-`MAINT_ROOT_APP`, and `MAINT_STATE_DIR` (default `~/.local/state/argocd-maintenance`). The first argument is a label for
+`MAINT_ROOT_APP`, `MAINT_ACCEPT_SUSPENDED=1` (accept Synced/Suspended as healthy, for example while KEDA keeps runner pools at 0 replicas), and `MAINT_STATE_DIR` (default `~/.local/state/argocd-maintenance`). The first argument is a label for
 the stage. The script records the state in an annotation on the Application and in a file in the state directory, and it
 changes only sync policies and replica counts.
 
