@@ -76,14 +76,21 @@ namespaces or groups and hides changes), not per line.
   monitoring, external-secrets), with exactly the string the template tests: `pkg.crossplane.io/v1` satisfies
   `Has "pkg.crossplane.io/v1"`, while `pkg.crossplane.io/v1/Provider` does not. The reverse holds as well:
   `kubectl api-versions` lists only `group/version`, so a template that tests the kind form (Harbor alerts:
-  `Has "monitoring.coreos.com/v1/PrometheusRule"`) renders empty. Grep the templates for `Has "` and pass each string as
-  written. Without them whole templates render empty and the diff looks clean. Compare the object count before and
-  after to catch it.
+  `Has "monitoring.coreos.com/v1/PrometheusRule"`) renders empty. Grep the templates for `Has "` to learn which strings
+  are tested, but derive the capabilities from the target cluster's discovery (`kubectl api-versions`,
+  `kubectl api-resources`): pass a string only when the cluster serves that group, version, or kind, and build the kind
+  form from the discovered kinds. Passing every string found in the templates renders objects that Argo CD would omit on
+  a cluster without that CRD, so the preview is not production-equivalent. Without any, whole templates render empty and
+  the diff looks clean. Compare the object count before and after to catch it.
 - Render the current commit twice before you trust a diff. Charts that generate secrets or certificates at render time
   (`randAlphaNum`, `genSignedCert`; the Harbor chart does) differ on every render in Secrets and in `checksum/...` pod
-  annotations. Leave Secrets and checksum lines out of the comparison and check that the Application's
-  `ignoreDifferences` covers those annotations (otherwise a sync would roll the pods). When you show a diff, list kinds
-  and names only: a raw diff of rendered manifests prints private keys into the log.
+  annotations. Suppress only the fields that the two renders of the same commit prove nondeterministic (the random
+  values and the checksum annotations that follow from them); compare every other field of a Secret and of a checksum
+  source, because a changed configuration can live in a Secret and show up elsewhere only as a new checksum. Check that
+  the Application's `ignoreDifferences` covers those annotations AND that its sync options contain
+  `RespectIgnoreDifferences=true`: `ignoreDifferences` alone only leaves them out of the sync status, a full sync
+  triggered by another change still applies a new checksum and rolls the pods. When you show a diff, list kinds and
+  names only: a raw diff of rendered manifests prints private keys into the log.
 - Stop when `git fetch` or `git worktree add` fails. A loop that carries on renders the working copy and compares the
   wrong trees. When the remote is SSH and not usable from the shell, fetch from the HTTPS URL with `http.extraheader`
   and use `FETCH_HEAD`.
@@ -150,8 +157,9 @@ non-admin user after every promotion of an application, and test the pod start p
 - Evaluate every `expr` against the production Prometheus before the move (`/api/v1/query`). An expression that returns
   series fires at once: that is a finding. Name the expected one in the script (Harbor: `HarborProjectQuotaFillsSoon`,
   buildcache predicted to fill its limit) and fail on any other pending or firing alert after the load.
-- Guard: the CRD exists, the Prometheus `ruleSelector` label matches the label of the rule, no rule of that name exists
-  yet, the targets the rules need are up.
+- Guard: the CRD exists, the Prometheus `ruleSelector` label matches the label of the rule, the targets the rules need
+  are up. For a NEW rule no object of that name may exist yet; for an update the existing rule must belong to the
+  expected Application (tracking label or annotation) and its changes are reviewed in the render diff.
 - After the move wait 70 to 120 seconds for the rule load, then read `/api/v1/rules?type=alert` for the group: every
   alert present, health `ok`, state as expected. State whether Alertmanager is on: without it nothing is notified.
 
